@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -345,3 +345,99 @@ def test_chunk_dense_keeps_history_per_request(fake_package, monkeypatch, vendor
     assert final is None and h.shape == (2, 2, 1, 3, 4)
     assert h[:, 0].eq(0).all()
     assert h[0, 1].eq(64).all() and h[1, 1].eq(128).all()
+
+
+@pytest.mark.parametrize("vendor", ["iluvatar", "nvidia", "thead"])
+def test_packed_decode_sglang_slot_contract(fake_package, monkeypatch, vendor):
+    op = "fused_recurrent_gated_delta_rule_packed_decode"
+    fake_package.vendor_name = vendor
+    calls = []
+
+    def packed(*, zero_is_padding, **args):
+        calls.append(zero_is_padding)
+        assert args["ssm_state_indices"].tolist() == [0, -1]
+        assert args["mixed_qkv"].stride(-1) == 1
+        return args["out"], args["initial_state"]
+
+    fake_package.get_op = {op: packed}.get
+    monkeypatch.setattr(FlagOSBackend, "is_available", lambda self: False)
+    assert FlagOSBackend().is_op_available(op)
+    value = torch.empty(2, 12)[:, ::2]
+    state = torch.empty(3, 1, 2, 2)
+    out = torch.empty(2, 1, 1, 2)
+    o, s = fla.fused_recurrent_gated_delta_rule_packed_decode_flagos(
+        value, torch.empty(2, 1), torch.empty(2, 1), torch.empty(1),
+        torch.empty(1), 1.0, state, out, torch.tensor([0, -1]),
+    )
+    assert calls == [False]
+    assert o is out and s is state
+
+
+def test_iluvatar_model_bridge_accepts_padding_only_kernel(fake_package, monkeypatch):
+    from sglang_fl.dispatch import fla_patch
+    from sglang_fl.dispatch.bridge import fla_packed_decode
+
+    op = "fused_recurrent_gated_delta_rule_packed_decode"
+    fake_package.vendor_name = "iluvatar"
+    calls = []
+
+    def legacy(*, ssm_state_indices, initial_state, out, **kwargs):
+        assert "zero_is_padding" not in kwargs
+        assert ssm_state_indices.stride(0) == 1
+        calls.append(ssm_state_indices.tolist())
+        return out, initial_state
+
+    fake_package.get_op = {op: legacy}.get
+    public = SimpleNamespace(fused_recurrent_gated_delta_rule=None)
+    setattr(public, op, None)
+    model = SimpleNamespace()
+    modules = {
+        "sglang.kernels.ops.attention.fla.chunk": SimpleNamespace(chunk_gated_delta_rule=None),
+        "sglang.kernels.ops.attention.fla.fused_recurrent": public,
+        "sglang.srt.layers.attention.linear.kernels.gdn_triton": model,
+    }
+    monkeypatch.setattr(fla_patch, "_originals", {})
+    monkeypatch.setattr(fla_patch, "importlib", SimpleNamespace(import_module=modules.__getitem__))
+    monkeypatch.setattr(
+        fla_packed_decode, "call_op",
+        lambda name, **kw: fla.fused_recurrent_gated_delta_rule_packed_decode_flagos(**kw),
+    )
+    fla_patch.patch_fla_functions(iluvatar_mamba_pool=True)
+    inp = torch.zeros(2, 6)
+    gate = torch.zeros(2, 1)
+    h = torch.zeros(3, 1, 2, 2)
+    out = torch.empty(2, 1, 1, 2)
+    indices = torch.tensor([2, 9, 0, 9])[::2]
+    args = (inp, gate, gate, gate[0], gate[0], 1.0, h, out, indices)
+    actual, state = getattr(model, op)(*args)
+    assert actual is out and state is h and calls == [[2, 0]]
+    assert not fla_patch.using_mamba_pool.get()
+    assert flaggems_sglang.get_op(op) is None
+    assert getattr(public, op) is fla_packed_decode.fused_recurrent_gated_delta_rule_packed_decode_bridge
+
+
+@pytest.mark.parametrize("vendor", ["iluvatar", "nvidia", "thead", "metax"])
+def test_packed_decode_requires_verified_export(fake_package, monkeypatch, vendor):
+    op = "fused_recurrent_gated_delta_rule_packed_decode"
+    fake_package.vendor_name = vendor
+
+    def old_kernel(**kwargs):
+        raise AssertionError("legacy package API must not be invoked")
+
+    def new_kernel(*, zero_is_padding, **kwargs):
+        raise AssertionError("unverified vendor must not be invoked")
+
+    fake_package.get_op = {op: new_kernel if vendor == "metax" else old_kernel}.get
+    assert flaggems_sglang.get_op(op) is None
+    if vendor != "iluvatar":
+        monkeypatch.delattr(torch, "corex", raising=False)
+        assert not FlagOSBackend().is_op_available(op)
+        return
+    monkeypatch.setattr(torch, "corex", object(), raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        fla, "_packed_decode_kernel",
+        lambda: (type("Triton", (), {"next_power_of_2": staticmethod(int)}),
+                 {0: None}),
+    )
+    assert FlagOSBackend().is_op_available(op)

@@ -9,6 +9,8 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
+from sglang_fl.dispatch.fla_patch import using_mamba_pool
+
 from .flaggems_sglang import get_op
 
 
@@ -51,6 +53,10 @@ def is_fla_op_available(op_name: str) -> bool:
                 callable(kernel) for kernel in _chunk_kernels()
             )
         if op_name == "fused_recurrent_gated_delta_rule_packed_decode":
+            if get_op(op_name) is not None:
+                return True
+            if not (hasattr(torch, "corex") and torch.cuda.is_available()):
+                return False
             triton, kernel = _packed_decode_kernel()
             return hasattr(kernel, "__getitem__") and callable(triton.next_power_of_2)
         if op_name == "fused_recurrent_gated_delta_rule":
@@ -305,6 +311,11 @@ def fused_recurrent_gated_delta_rule_flagos(
     return output, final_state if output_final_state else None
 
 
+def _unit_last_stride(tensor: torch.Tensor) -> torch.Tensor:
+    """The packed kernel reads channels consecutively but accepts padded rows."""
+    return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
+
+
 def fused_recurrent_gated_delta_rule_packed_decode_flagos(
     mixed_qkv: torch.Tensor,
     a: torch.Tensor,
@@ -353,6 +364,27 @@ def fused_recurrent_gated_delta_rule_packed_decode_flagos(
         raise ValueError("invalid packed decode state indices or output shape")
     if batch == 0:
         return out, initial_state
+
+    op_name = "fused_recurrent_gated_delta_rule_packed_decode"
+    kernel = get_op(op_name)
+    slot_options = {"zero_is_padding": False}
+    if kernel is None and using_mamba_pool.get():
+        kernel = get_op(op_name, allow_padding_slot_zero=True)
+        slot_options = {}
+    if kernel is not None:
+        return kernel(
+            mixed_qkv=_unit_last_stride(mixed_qkv),
+            a=_unit_last_stride(a),
+            b=_unit_last_stride(b),
+            A_log=_unit_last_stride(A_log),
+            dt_bias=_unit_last_stride(dt_bias),
+            scale=scale,
+            initial_state=initial_state,
+            out=out,
+            ssm_state_indices=ssm_state_indices.contiguous(),
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            **slot_options,
+        )
 
     query, key, value = torch.split(
         mixed_qkv, (query_dim, query_dim, value_heads * value_dim), -1

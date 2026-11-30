@@ -56,8 +56,11 @@ class FlagOSBackend(Backend):
 
     def is_op_available(self, op_name: str) -> bool:
         """Probe the concrete optional kernel, not just the FlagGems package."""
-        if op_name == "chunk_gated_delta_rule":
-            # FlagGems-sglang can provide chunk independently of flag_gems.
+        if op_name in (
+            "chunk_gated_delta_rule",
+            "fused_recurrent_gated_delta_rule_packed_decode",
+        ):
+            # Probe FlagGems-sglang before testing the legacy FlagGems package.
             from .impl.fla import is_fla_op_available
 
             return is_fla_op_available(op_name)
@@ -75,10 +78,7 @@ class FlagOSBackend(Backend):
         # These are newly introduced defaults for CoreX. Keep existing CUDA,
         # MUSA and other vendors on their current implementations until their
         # FlagGems fused-kernel contracts have been validated independently.
-        if op_name in (
-            "fused_recurrent_gated_delta_rule_packed_decode",
-            "fused_moe",
-        ):
+        if op_name == "fused_moe":
             import torch
 
             if not (hasattr(torch, "corex") and torch.cuda.is_available()):

@@ -263,6 +263,7 @@ def test_packed_decode_independent_rows_fp32_gates_and_inplace_cache(
     out = torch.full((batch, 1, value_heads, value_dim), 7.0, dtype=mixed.dtype)
     calls = []
 
+    monkeypatch.setattr(fla, "get_op", lambda _: None)
     monkeypatch.setattr(
         fla, "_packed_decode_kernel", lambda: _fake_packed_runtime(calls)
     )

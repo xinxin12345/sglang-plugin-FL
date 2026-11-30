@@ -2,6 +2,8 @@
 """Monkey-patch SGLang FLA functions to use dispatch mechanism."""
 
 from collections.abc import Collection
+from contextvars import ContextVar
+from functools import wraps
 import importlib
 import logging
 
@@ -9,6 +11,7 @@ logger = logging.getLogger(__name__)
 
 # Store original (unpatched) FLA functions so backends can call them without recursion.
 _originals = {}
+using_mamba_pool = ContextVar("packed_decode_using_mamba_pool", default=False)
 
 
 def get_original(name: str):
@@ -16,9 +19,24 @@ def get_original(name: str):
     return _originals.get(name)
 
 
+def _mamba_pool_bridge(bridge):
+    @wraps(bridge)
+    def packed_decode(*args, **kwargs):
+        # The GDN model receives Mamba pool indices. Slot zero is reserved.
+        token = using_mamba_pool.set(True)
+        try:
+            return bridge(*args, **kwargs)
+        finally:
+            using_mamba_pool.reset(token)
+
+    return packed_decode
+
+
 def patch_fla_functions(
     excluded_ops: Collection[str] = (),
     excluded_gdn_ops: Collection[str] = (),
+    *,
+    iluvatar_mamba_pool: bool = False,
 ):
     """
     Replace SGLang's FLA module-level functions with dispatch bridges.
@@ -98,9 +116,10 @@ def patch_fla_functions(
             if "chunk_gated_delta_rule" not in excluded_gdn_ops:
                 gdn_triton.chunk_gated_delta_rule = chunk_gated_delta_rule_bridge
             if "fused_recurrent_gated_delta_rule_packed_decode" not in excluded_gdn_ops:
-                gdn_triton.fused_recurrent_gated_delta_rule_packed_decode = (
-                    fused_recurrent_gated_delta_rule_packed_decode_bridge
-                )
+                bridge = fused_recurrent_gated_delta_rule_packed_decode_bridge
+                if iluvatar_mamba_pool:
+                    bridge = _mamba_pool_bridge(bridge)
+                gdn_triton.fused_recurrent_gated_delta_rule_packed_decode = bridge
             logger.info("Patched FLA functions in gdn_triton.py")
         except Exception as e:
             logger.warning(f"Failed to patch gdn_triton.py: {e}")
