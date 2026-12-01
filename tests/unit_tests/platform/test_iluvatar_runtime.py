@@ -19,6 +19,7 @@ from sglang_fl.dispatch.backends.vendor.iluvatar.patches import (
     clamp_position,
     conv_state_dtype,
     legacy_gpu_gate,
+    mtp,
     speculative_tree,
 )
 
@@ -205,6 +206,7 @@ def test_overlay_runs_pdl_before_sglang_imports_and_retries(monkeypatch):
             raise RuntimeError("transient import failure")
 
     prefix = "sglang_fl.dispatch.backends.vendor.iluvatar.patches"
+    monkeypatch.setattr(mtp, "patch_mtp", lambda: calls.append("mtp"))
     monkeypatch.setitem(
         sys.modules,
         prefix + ".triton_pdl",
@@ -248,7 +250,137 @@ def test_overlay_runs_pdl_before_sglang_imports_and_retries(monkeypatch):
         "legacy",
         "stream_capture",
         "speculative",
+        "mtp",
     ]
+
+
+@pytest.mark.parametrize("packed_aux", [False, True])
+def test_mtp_single_prefill_prunes_every_hidden_tensor(monkeypatch, packed_aux):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    hidden = torch.arange(12).reshape(3, 4)
+    aux = hidden + 20
+    meta = SimpleNamespace(
+        forward_mode="extend", extend_return_logprob=False, extend_seq_lens_cpu=[3]
+    )
+    prune = mtp._wrap_prune(lambda *_: pytest.fail("unexpected fallback"), "extend")
+    states, before, extra, sample, logprob, token_map = prune(
+        None, hidden, hidden + 10, aux if packed_aux else [aux], meta
+    )
+    assert torch.equal(states, hidden[-1:])
+    assert torch.equal(before, (hidden + 10)[-1:])
+    assert torch.equal(extra if packed_aux else extra[0], aux[-1:])
+    assert (sample, logprob, token_map) == (None, None, [])
+
+
+@pytest.mark.parametrize(
+    ("mode", "lengths", "logprobs", "capturing"),
+    [
+        ("extend", [1, 2], False, False),
+        ("extend", [2], False, False),
+        ("extend", None, False, False),
+        ("extend", [3], True, False),
+        ("extend", [3], False, True),
+        ("target_verify", [3], False, False),
+        ("decode", [3], False, False),
+    ],
+)
+def test_mtp_prune_delegates_other_inputs(
+    monkeypatch, mode, lengths, logprobs, capturing
+):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    meta = SimpleNamespace(
+        forward_mode=mode, extend_seq_lens_cpu=lengths, extend_return_logprob=logprobs
+    )
+    sentinel = object()
+    original_args = []
+
+    def original(*args):
+        original_args.append(args)
+        return sentinel
+
+    args = (None, torch.empty(3, 4), None, None, meta)
+    assert mtp._wrap_prune(original, "extend")(*args) is sentinel
+    assert original_args == [args]
+
+
+@pytest.mark.parametrize(
+    ("triton", "graph_off", "steps", "extend_off", "expected"),
+    [
+        (True, False, 3, False, ["draft_decode", "draft_extend"]),
+        (True, False, 1, False, ["draft_extend"]),
+        (True, False, 3, True, ["draft_decode"]),
+        (True, True, 3, False, []),
+        (False, False, 3, False, ["original"]),
+    ],
+)
+def test_mtp_triton_draft_capture(triton, graph_off, steps, extend_off, expected):
+    calls = []
+
+    class TritonAttention:
+        pass
+
+    class Worker:
+        def _capture_cuda_graphs(self):
+            calls.append("original")
+
+    def runner(phase):
+        def capture(worker):
+            calls.append(phase)
+            return phase
+
+        return capture
+
+    eagle = SimpleNamespace(
+        EagleDraftWorker=Worker,
+        TritonAttnBackend=TritonAttention,
+        Phase=SimpleNamespace(DECODE="decode"),
+        Backend=SimpleNamespace(DISABLED="disabled"),
+        check_cuda_graph_backend=lambda *_: graph_off,
+        get_model=lambda: SimpleNamespace(model_impl="sglang"),
+        get_batch_sizes_to_capture=lambda _: ([1], None),
+        get_exec=lambda: SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_config=SimpleNamespace(
+                    decode=SimpleNamespace(backend="graph")
+                )
+            )
+        ),
+        get_available_gpu_memory=lambda *_: 32,
+        logger=None,
+        log_info_on_rank0=lambda *_: None,
+        envs=SimpleNamespace(
+            SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH=SimpleNamespace(
+                get=lambda: extend_off
+            )
+        ),
+        EAGLEDraftCudaGraphRunner=runner("draft_decode"),
+        EAGLEDraftExtendCudaGraphRunner=runner("draft_extend"),
+    )
+    worker = Worker()
+    worker.target_worker = SimpleNamespace(device="cuda")
+    worker.draft_extend_attn_backend = TritonAttention() if triton else object()
+    worker.speculative_num_steps, worker.speculative_num_draft_tokens = steps, 4
+    worker.draft_runner, worker.topk = object(), 1
+    worker.device, worker.gpu_id = "cuda", 0
+    worker._specialized_graph_memory_usage, worker._specialized_graph_time_usage = (
+        {},
+        {},
+    )
+    mtp._patch_draft_worker(eagle)
+    patched = Worker._capture_cuda_graphs
+    mtp._patch_draft_worker(eagle)
+    assert Worker._capture_cuda_graphs is patched
+    worker._capture_cuda_graphs()
+    assert calls == expected
+    if triton:
+        assert worker.cuda_graph_runner == (
+            "draft_decode" if "draft_decode" in expected else None
+        )
+        assert worker.cuda_graph_runner_for_draft_extend == (
+            "draft_extend" if "draft_extend" in expected else None
+        )
+        assert set(worker._specialized_graph_memory_usage) == set(expected)
+        assert set(worker._specialized_graph_time_usage) == set(expected)
 
 
 def _load_model_config_bootstrap(monkeypatch, original, loader, active, hooks=None):
