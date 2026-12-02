@@ -1112,6 +1112,9 @@ def load_plugin():
         patch_fla_functions(
             excluded_ops=fla_excluded_ops,
             excluded_gdn_ops=fla_excluded_gdn_ops,
+            iluvatar_mamba_pool=(
+                device_info is not None and device_info.vendor_name == "iluvatar"
+            ),
         )
 
         if legacy_fused_op_dispatch:
