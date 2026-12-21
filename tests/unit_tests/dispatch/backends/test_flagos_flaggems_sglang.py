@@ -416,18 +416,40 @@ def test_iluvatar_model_bridge_accepts_padding_only_kernel(fake_package, monkeyp
     assert getattr(public, op) is fla_packed_decode.fused_recurrent_gated_delta_rule_packed_decode_bridge
 
 
-@pytest.mark.parametrize("vendor", ["iluvatar", "nvidia", "thead", "metax"])
+@pytest.mark.parametrize("vendor", ["iluvatar", "nvidia", "thead"])
+def test_accepts_legacy_packed_decode(fake_package, monkeypatch, vendor):
+    op = "fused_recurrent_gated_delta_rule_packed_decode"
+    fake_package.vendor_name = vendor
+    calls = []
+
+    def legacy(*, ssm_state_indices, initial_state, out, **kwargs):
+        assert "zero_is_padding" not in kwargs
+        calls.append(ssm_state_indices.tolist())
+        return out, initial_state
+
+    fake_package.get_op = {op: legacy}.get
+    monkeypatch.delattr(torch, "corex", raising=False)
+    assert flaggems_sglang.get_op(op) is None
+    assert FlagOSBackend().is_op_available(op)
+    inp = torch.zeros(2, 6)
+    gate = torch.zeros(2, 1)
+    state = torch.zeros(3, 1, 2, 2)
+    out = torch.empty(2, 1, 1, 2)
+    actual, updated = fla.fused_recurrent_gated_delta_rule_packed_decode_flagos(
+        inp, gate, gate, gate[0], gate[0], 1.0, state, out, torch.tensor([2, 0]),
+    )
+    assert actual is out and updated is state and calls == [[2, 0]]
+
+
+@pytest.mark.parametrize("vendor", ["iluvatar", "metax"])
 def test_packed_decode_requires_verified_export(fake_package, monkeypatch, vendor):
     op = "fused_recurrent_gated_delta_rule_packed_decode"
     fake_package.vendor_name = vendor
 
-    def old_kernel(**kwargs):
-        raise AssertionError("legacy package API must not be invoked")
-
     def new_kernel(*, zero_is_padding, **kwargs):
         raise AssertionError("unverified vendor must not be invoked")
 
-    fake_package.get_op = {op: new_kernel if vendor == "metax" else old_kernel}.get
+    fake_package.get_op = {op: new_kernel if vendor == "metax" else None}.get
     assert flaggems_sglang.get_op(op) is None
     if vendor != "iluvatar":
         monkeypatch.delattr(torch, "corex", raising=False)

@@ -42,3 +42,18 @@ flagos_blacklist:
   - _index_put_impl_
   - count_nonzero
   - mm
+  - native_layer_norm
+  - _foreach_copy_
+
+# Per-op backend order (overrides `prefer` for the listed op only).
+# Tokens: vendor (platform-native), flagos (FlagGems/Triton), reference (pure PyTorch)
+# Each op tries candidates left-to-right; falls to the next on failure.
+op_backends:
+  silu_and_mul:
+    - flagos
+  fused_recurrent_gated_delta_rule_packed_decode:
+    - flagos
+  gemma_rms_norm:
+    - flagos
+  chunk_gated_delta_rule:
+    - flagos

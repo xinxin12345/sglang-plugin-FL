@@ -9,8 +9,6 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
-from sglang_fl.dispatch.fla_patch import using_mamba_pool
-
 from .flaggems_sglang import get_op
 
 
@@ -53,7 +51,8 @@ def is_fla_op_available(op_name: str) -> bool:
                 callable(kernel) for kernel in _chunk_kernels()
             )
         if op_name == "fused_recurrent_gated_delta_rule_packed_decode":
-            if get_op(op_name) is not None:
+            # The NVIDIA driver must have allow_padding_slot_zero=True to be usable.
+            if get_op(op_name, allow_padding_slot_zero=True) is not None:
                 return True
             if not (hasattr(torch, "corex") and torch.cuda.is_available()):
                 return False
@@ -368,7 +367,8 @@ def fused_recurrent_gated_delta_rule_packed_decode_flagos(
     op_name = "fused_recurrent_gated_delta_rule_packed_decode"
     kernel = get_op(op_name)
     slot_options = {"zero_is_padding": False}
-    if kernel is None and using_mamba_pool.get():
+    # using_mamba_pool.get() is always False on NVIDIA and True on Iluvatar.
+    if kernel is None:
         kernel = get_op(op_name, allow_padding_slot_zero=True)
         slot_options = {}
     if kernel is not None:
